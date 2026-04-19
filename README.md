@@ -1,43 +1,24 @@
-# OpenClaw on Dedalus
+# OpenClaw on Dedalus Machines
 
-Spin up a cloud VM, install an AI assistant, and share it with the world via a public URL -- all from one script.
+Deploy a personal AI assistant to a cloud VM with a public URL in under 60 seconds.
 
-## Setup
+## What it does
 
-```bash
-git clone https://github.com/dedalus-labs/openclaw-demo.git
-cd openclaw-demo
-cp .env.example .env   # fill in your keys
-npm install
-```
-
-You need a [Dedalus API key](https://dedaluslabs.ai) and an [Anthropic API key](https://console.anthropic.com).
+1. Creates a [Dedalus Machine](https://dedaluslabs.ai) (2 vCPU, 4 GiB RAM)
+2. Installs [OpenClaw](https://github.com/openclaw/openclaw) inside the VM
+3. Configures the AI gateway with Claude via the Dedalus API
+4. Starts the gateway and creates a public preview URL
+5. Prints the URL — open it on your phone, share it with anyone
 
 ## Run
 
 ```bash
-npx tsx demo.ts
+npm install
+DEDALUS_API_KEY=dsk_... npx tsx demo.ts
 ```
 
-## What happens
-
-1. Creates a Dedalus machine (2 vCPU, 4 GiB RAM, 10 GiB storage)
-2. Installs Node.js and [OpenClaw](https://github.com/nicepkg/openclaw) inside the VM
-3. Configures the AI gateway with your Anthropic key
-4. Starts the gateway (chat UI + OpenAI-compatible API)
-5. Creates a public preview URL via the Dedalus tunnel
-6. Prints the URL -- open it on your phone, share it with your audience
-
-The preview URL serves OpenClaw's full Control UI: browser chat, session history, tool call visualization, streaming responses.
-
-### WhatsApp (optional)
-
-```bash
-npx tsx demo.ts --whatsapp
-```
-
-After the preview URL is live, this connects your WhatsApp account. Scan the QR code that appears, and anyone who texts your number gets AI responses from the VM.
+Only one key needed. The Dedalus API proxies Anthropic models (`anthropic/claude-sonnet-4-20250514`).
 
 ## Cleanup
 
-Press `Ctrl+C` to destroy the machine.
+`Ctrl+C` destroys the machine.

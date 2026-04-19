@@ -1,220 +1,94 @@
-import "dotenv/config";
-import Dedalus from "dedalus-labs";
+import Dedalus from "dedalus";
+
+const API_KEY = process.env.DEDALUS_API_KEY;
+if (!API_KEY) throw new Error("Set DEDALUS_API_KEY");
 
 const client = new Dedalus({
-  xAPIKey: process.env.DEDALUS_API_KEY,
+  xAPIKey: API_KEY,
   baseURL: process.env.DEDALUS_BASE_URL ?? "https://dcs.dedaluslabs.ai",
 });
 
-const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
-if (!ANTHROPIC_KEY) throw new Error("ANTHROPIC_API_KEY is required");
+const H = "/home/machine";
+const BIN = `${H}/node-v22.15.0-linux-x64/bin`;
+const ENV = `export HOME=${H} PATH=${H}/.npm-global/bin:${BIN}:$PATH OPENCLAW_STATE_DIR=${H}/.openclaw OPENCLAW_NO_RESPAWN=1 NPM_CONFIG_PREFIX=${H}/.npm-global NPM_CONFIG_CACHE=${H}/.npm-cache TMPDIR=${H}/.tmp`;
 
-const WHATSAPP = process.argv.includes("--whatsapp");
+function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+function log(msg: string) { console.log(`[${new Date().toLocaleTimeString()}] ${msg}`); }
 
-// ---------------------------------------------------------------------------
-// exec helper -- run a command inside the VM, poll until done, return stdout
-// ---------------------------------------------------------------------------
-
-async function exec(
-  mid: string,
-  cmd: string,
-  timeoutMs = 120_000
-): Promise<string> {
-  const e = await client.machines.executions.create({
-    machine_id: mid,
-    command: ["/bin/bash", "-c", cmd],
-    timeout_ms: timeoutMs,
-  });
-
-  let result = e;
-  while (result.status !== "succeeded" && result.status !== "failed") {
-    await sleep(1000);
-    result = await client.machines.executions.retrieve({
-      machine_id: mid,
-      execution_id: e.execution_id,
-    });
-  }
-
-  const output = await client.machines.executions.output({
-    machine_id: mid,
-    execution_id: e.execution_id,
-  });
-
-  if (result.status === "failed") {
-    const msg = output.stderr?.trim() || `exit ${result.exit_code}`;
-    throw new Error(msg);
-  }
-  return output.stdout?.trim() ?? "";
+async function exec(mid: string, cmd: string, timeoutMs = 120_000): Promise<string> {
+  const e = await client.machines.executions.create({ machine_id: mid, command: ["/bin/bash", "-c", cmd], timeout_ms: timeoutMs });
+  let r = e;
+  while (r.status !== "succeeded" && r.status !== "failed") { await sleep(1000); r = await client.machines.executions.retrieve({ machine_id: mid, execution_id: e.execution_id }); }
+  const out = await client.machines.executions.output({ machine_id: mid, execution_id: e.execution_id });
+  if (r.status === "failed") throw new Error(out.stderr?.trim() || `exit ${r.exit_code}`);
+  return out.stdout?.trim() ?? "";
 }
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+async function getOrCreateMachine(): Promise<string> {
+  const list = await client.machines.list({ limit: 10 });
+  const hit = list.items?.find((m: any) => m.status.phase === "running");
+  if (hit) { log(`Reusing ${hit.machine_id}`); return hit.machine_id; }
+  log("Creating machine...");
+  const ws = await client.machines.create({ vcpu: 2, memory_mib: 4096, storage_gib: 10 });
+  log(`Machine ${ws.machine_id}`);
+  while ((await client.machines.retrieve({ machine_id: ws.machine_id })).status.phase !== "running") await sleep(1000);
+  log("Running."); await sleep(2000);
+  return ws.machine_id;
 }
 
-function log(msg: string) {
-  console.log(`[${new Date().toLocaleTimeString()}] ${msg}`);
+async function has(mid: string, check: string): Promise<boolean> {
+  return (await exec(mid, `${check} 2>/dev/null && echo ok || echo no`)).includes("ok");
 }
-
-// ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
 
 async function main() {
-  // 1. Create machine
-  log("Creating machine (2 vCPU, 4 GiB, 10 GiB storage)...");
-  const ws = await client.machines.create({
-    vcpu: 2,
-    memory_mib: 4096,
-    storage_gib: 10,
-  });
-  const mid = ws.machine_id;
-  log(`Machine: ${mid}`);
+  const mid = await getOrCreateMachine();
+  process.on("SIGINT", async () => { log("Destroying..."); await client.machines.update({ machine_id: mid, desired_state: "destroyed" }); process.exit(0); });
 
-  // Cleanup on Ctrl+C
-  process.on("SIGINT", async () => {
-    log("Destroying machine...");
-    await client.machines.update({ machine_id: mid, desired_state: "destroyed" });
-    process.exit(0);
-  });
+  // Node.js (tarball, no apt/unzip needed)
+  if (!await has(mid, `test -x ${BIN}/node`)) {
+    log("Installing Node.js...");
+    await exec(mid, `curl -fsSL https://nodejs.org/dist/v22.15.0/node-v22.15.0-linux-x64.tar.xz | tar -xJ -C ${H}`);
+  } else log("Node.js ready.");
 
-  // Poll until running
-  let machine = ws;
-  while (machine.status.phase !== "running") {
-    if (machine.status.phase === "failed") {
-      throw new Error(`Machine failed: ${machine.status.reason}`);
-    }
-    await sleep(2000);
-    machine = await client.machines.retrieve({ machine_id: mid });
+  // OpenClaw (npm global to /home/machine)
+  if (!await has(mid, `${ENV} && command -v openclaw`)) {
+    log("Installing OpenClaw...");
+    await exec(mid, `mkdir -p ${H}/.npm-global ${H}/.npm-cache ${H}/.tmp ${H}/.openclaw && ${ENV} && npm i -g openclaw@latest 2>&1 | tail -3`);
+  } else log("OpenClaw ready.");
+
+  log(`OpenClaw ${await exec(mid, `${ENV} && openclaw --version`)}`);
+
+  // Configure (idempotent, fast)
+  log("Configuring...");
+  await exec(mid, `${ENV} && ` + [
+    `openclaw config set gateway.mode local`,
+    `openclaw config set gateway.bind "0.0.0.0"`,
+    `openclaw config set agent.model "anthropic/claude-sonnet-4-20250514"`,
+    `openclaw config set env.vars.ANTHROPIC_API_KEY "${API_KEY}"`,
+    `openclaw config set env.vars.ANTHROPIC_BASE_URL "https://api.dedaluslabs.ai/v1"`,
+    `openclaw config set gateway.http.endpoints.chatCompletions.enabled true`,
+  ].join(" && "));
+
+  // Gateway
+  if (await has(mid, "ss -tlnp | grep 18789")) {
+    log("Gateway already running.");
+  } else {
+    log("Starting gateway...");
+    await exec(mid, `cat > ${H}/run-gw.sh << 'EOF'\n#!/bin/bash\nexport HOME=${H}\nexport PATH=${H}/.npm-global/bin:${BIN}:$PATH\nexport OPENCLAW_STATE_DIR=${H}/.openclaw\nexport OPENCLAW_NO_RESPAWN=1\nexec openclaw gateway run --auth none >> ${H}/.openclaw/gateway.log 2>&1\nEOF\nchmod +x ${H}/run-gw.sh`);
+    await exec(mid, `setsid ${H}/run-gw.sh </dev/null &>/dev/null & disown && sleep 10`);
+    if (!await has(mid, "ss -tlnp | grep 18789")) throw new Error("Gateway failed to start");
   }
-  log("Machine running.");
+  log("Gateway healthy.");
 
-  // Wait for guest agent
-  await sleep(5000);
-
-  // 2. Install Node.js
-  log("Installing Node.js 22...");
-  await exec(
-    mid,
-    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - 2>&1 | tail -3 " +
-      "&& apt-get install -y nodejs 2>&1 | tail -3"
-  );
-
-  // 3. Install OpenClaw
-  log("Installing OpenClaw...");
-  await exec(
-    mid,
-    "mkdir -p /home/machine/.npm-global /home/machine/.npm-cache " +
-      "/home/machine/.tmp /home/machine/.openclaw /home/machine/.compile-cache && " +
-      "NPM_CONFIG_PREFIX=/home/machine/.npm-global " +
-      "NPM_CONFIG_CACHE=/home/machine/.npm-cache " +
-      "TMPDIR=/home/machine/.tmp " +
-      "npm install -g openclaw@latest 2>&1 | tail -5"
-  );
-
-  const ENV =
-    "export PATH=/home/machine/.npm-global/bin:$PATH " +
-    "&& export HOME=/home/machine " +
-    "&& export OPENCLAW_STATE_DIR=/home/machine/.openclaw " +
-    "&& export NODE_COMPILE_CACHE=/home/machine/.compile-cache " +
-    "&& export OPENCLAW_NO_RESPAWN=1";
-
-  const version = await exec(mid, `${ENV} && openclaw --version`);
-  log(`OpenClaw ${version}`);
-
-  // 4. Configure
-  log("Configuring gateway...");
-  await exec(mid, `${ENV} && openclaw config set gateway.mode local`);
-  await exec(mid, `${ENV} && openclaw config set gateway.bind "0.0.0.0"`);
-  await exec(
-    mid,
-    `${ENV} && openclaw config set env.vars.ANTHROPIC_API_KEY "${ANTHROPIC_KEY}"`
-  );
-  await exec(
-    mid,
-    `${ENV} && openclaw config set gateway.http.endpoints.chatCompletions.enabled true`
-  );
-
-  // 5. Start gateway
-  log("Starting gateway...");
-  await exec(
-    mid,
-    `echo '#!/bin/bash' > /home/machine/start-gateway.sh && ` +
-      `echo 'export PATH=/home/machine/.npm-global/bin:$PATH' >> /home/machine/start-gateway.sh && ` +
-      `echo 'export HOME=/home/machine' >> /home/machine/start-gateway.sh && ` +
-      `echo 'export OPENCLAW_STATE_DIR=/home/machine/.openclaw' >> /home/machine/start-gateway.sh && ` +
-      `echo 'export NODE_COMPILE_CACHE=/home/machine/.compile-cache' >> /home/machine/start-gateway.sh && ` +
-      `echo 'export OPENCLAW_NO_RESPAWN=1' >> /home/machine/start-gateway.sh && ` +
-      `echo 'exec openclaw gateway run --auth none > /home/machine/.openclaw/gateway.log 2>&1' >> /home/machine/start-gateway.sh && ` +
-      `chmod +x /home/machine/start-gateway.sh`
-  );
-  await exec(
-    mid,
-    "setsid /home/machine/start-gateway.sh </dev/null &>/dev/null & disown && sleep 10 && echo launched"
-  );
-
-  // 6. Verify
-  const health = await exec(mid, "ss -tlnp | grep 18789");
-  if (!health.includes("18789")) throw new Error("Gateway not listening");
-  log("Gateway healthy on :18789");
-
-  // 7. Create preview
-  log("Creating preview URL...");
-  const preview = await client.machines.previews.create({
-    machine_id: mid,
-    port: 18789,
-    protocol: "http",
-  });
-  log("");
-  log("============================================================");
-  log(`  Preview URL: ${preview.url}`);
-  log("  Open this on your phone. Chat with AI in a VM.");
-  log("============================================================");
-  log("");
-
-  // 8. Optional: WhatsApp
-  if (WHATSAPP) {
-    log("Setting up WhatsApp integration...");
-    log("Scan the QR code below with WhatsApp > Linked Devices:");
-    log("");
-
-    const waExec = await client.machines.executions.create({
-      machine_id: mid,
-      command: ["/bin/bash", "-c", `${ENV} && openclaw integrations whatsapp`],
-      timeout_ms: 60_000,
-    });
-
-    // Poll output for QR code
-    let printed = false;
-    for (let i = 0; i < 30; i++) {
-      await sleep(2000);
-      const out = await client.machines.executions.output({
-        machine_id: mid,
-        execution_id: waExec.execution_id,
-      });
-      if (out.stdout && !printed) {
-        console.log(out.stdout);
-        printed = true;
-      }
-      const status = await client.machines.executions.retrieve({
-        machine_id: mid,
-        execution_id: waExec.execution_id,
-      });
-      if (status.status === "succeeded") {
-        log("WhatsApp connected! Anyone who texts you gets AI.");
-        break;
-      }
-      if (status.status === "failed") {
-        log("WhatsApp setup failed. The preview URL still works.");
-        break;
-      }
-    }
-  }
-
-  log("Press Ctrl+C to destroy the machine and exit.");
-  await new Promise(() => {}); // hang until SIGINT
+  // Preview
+  log("Creating preview...");
+  const p = await client.machines.previews.create({ machine_id: mid, port: 18789, protocol: "http" });
+  log("\n============================================================");
+  log(`  ${p.url}`);
+  log("  Open on your phone. Chat with AI running in a VM.");
+  log("============================================================\n");
+  log("Ctrl+C to destroy.");
+  await new Promise(() => {});
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+main().catch((err) => { console.error(err); process.exit(1); });

@@ -7,8 +7,7 @@
     "demo": "tsx demo.ts"
   },
   "dependencies": {
-    "dedalus-labs": "latest",
-    "dotenv": "^16.4.7"
+    "dedalus": "latest"
   },
   "devDependencies": {
     "tsx": "^4.19.0",
